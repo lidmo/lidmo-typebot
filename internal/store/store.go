@@ -3,6 +3,7 @@
 package store
 
 import (
+	"encoding/json"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -11,6 +12,7 @@ import (
 var (
 	bucketSessions = []byte("sessions")
 	bucketEvents   = []byte("events")
+	bucketChoices  = []byte("choices")
 )
 
 // Store wraps a bbolt database.
@@ -25,7 +27,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bucketSessions, bucketEvents} {
+		for _, b := range [][]byte{bucketSessions, bucketEvents, bucketChoices} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -79,9 +81,43 @@ func (s *Store) IsEventProcessed(eventID string) (bool, error) {
 	return done, err
 }
 
-// MarkEventProcessed records eventID as processed. Call only AFTER the outbound send(s) are accepted.
+// MarkEventProcessed records eventID as processed. Called once the Typebot flow
+// has advanced (before best-effort sends), so a redelivery never advances twice.
 func (s *Store) MarkEventProcessed(eventID string) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
 		return tx.Bucket(bucketEvents).Put([]byte(eventID), []byte{1})
+	})
+}
+
+// SetChoices stores the WhatsApp option-id -> full Typebot label map for the
+// last choice rendered to phone, so a truncated reply title can be resolved
+// back to the exact label Typebot matches on.
+func (s *Store) SetChoices(phone string, idToLabel map[string]string) error {
+	b, err := json.Marshal(idToLabel)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketChoices).Put([]byte(phone), b)
+	})
+}
+
+// Choices returns the option-id -> label map for phone, or nil if none.
+func (s *Store) Choices(phone string) (map[string]string, error) {
+	var out map[string]string
+	err := s.db.View(func(tx *bolt.Tx) error {
+		v := tx.Bucket(bucketChoices).Get([]byte(phone))
+		if v == nil {
+			return nil
+		}
+		return json.Unmarshal(v, &out)
+	})
+	return out, err
+}
+
+// ClearChoices removes any stored choice map for phone.
+func (s *Store) ClearChoices(phone string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketChoices).Delete([]byte(phone))
 	})
 }

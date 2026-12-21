@@ -71,6 +71,20 @@ docker build -t lidmo-typebot .
 docker run --env-file .env -p 8080:8080 -v lidmo-typebot-data:/data lidmo-typebot
 ```
 
+## Delivery semantics
+
+- **Ack-then-async, advance-once.** The webhook verifies the HMAC, dedups, and
+  acks 2xx within the Relay's 15 s window, then processes in a per-phone serial
+  worker. The Typebot flow is advanced, and the event marked processed, **before**
+  the WhatsApp send — so a duplicate relay delivery never advances the flow twice.
+- **Outbound is best-effort.** Because the flow is marked advanced before sending
+  and the Relay already got its 2xx, a failed WhatsApp send (transient BSP error,
+  or a suspended tenant) **drops that bubble** rather than re-advancing the flow;
+  there is no persistent outbound retry queue in v1. Low-volume single-tenant.
+- **Long choice labels are matched correctly.** WhatsApp truncates button/row
+  titles (20/24 chars) for display, but the reply is resolved back to the exact
+  Typebot label via the stored option-id map — long labels still match the flow.
+
 ## v1 limits (known)
 
 - **Single-tenant, one flow** per deploy (one asset ↔ one `publicId`).

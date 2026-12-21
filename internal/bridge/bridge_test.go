@@ -173,26 +173,29 @@ func TestHandleReceived_DuplicateEventID_AdvancesFlowOnce(t *testing.T) {
 	}
 }
 
-func TestHandleReceived_MarksEventOnlyAfterSendAccepted(t *testing.T) {
+func TestHandleReceived_SendFailure_MarksAfterAdvance_NoDoubleAdvance(t *testing.T) {
+	// The Typebot flow is mutated by ContinueChat before the WhatsApp send. The
+	// event is marked right after the flow advances, so a send failure drops the
+	// bubble best-effort and a redelivery never advances the flow a second time.
 	bot := &fakeBot{contResp: withInput(typebot.ChatResponse{SessionID: "s1", Messages: []typebot.Message{{Type: "text", Text: "r"}}})}
 	snd := &fakeSender{err: &lidmo.HTTPError{Status: 500}}
 	b, st := newBridge(t, bot, snd)
 	_ = st.SetSession("5511", "s1")
 	d := ReceivedData{EventID: "e7", ProviderMessageID: "p7", From: "5511", Type: TypeText, Text: "x"}
 
-	if err := b.HandleReceived(context.Background(), d); err == nil {
-		t.Fatal("expected error on send failure")
-	}
-	if done, _ := st.IsEventProcessed("e7"); done {
-		t.Fatal("event marked despite send failure")
-	}
-	// Recover: a redelivery re-processes and succeeds.
-	snd.err = nil
 	if err := b.HandleReceived(context.Background(), d); err != nil {
-		t.Fatalf("retry: %v", err)
+		t.Fatalf("best-effort send failure must not error the worker: %v", err)
 	}
 	if done, _ := st.IsEventProcessed("e7"); !done {
-		t.Fatal("event not marked after successful retry")
+		t.Fatal("event must be marked after the flow advanced")
+	}
+	// A redelivery of the same event must NOT advance the flow again.
+	snd.err = nil
+	if err := b.HandleReceived(context.Background(), d); err != nil {
+		t.Fatalf("duplicate: %v", err)
+	}
+	if bot.contCalls != 1 {
+		t.Errorf("ContinueChat calls = %d, want 1 (no double advance)", bot.contCalls)
 	}
 }
 
@@ -245,7 +248,7 @@ func TestHandleReceived_InboundMedia_SendsCaptionOrMarkerAsText(t *testing.T) {
 	}
 }
 
-func TestHandleReceived_SuspendedTenantOnSend_NotMarkedLoggedNoCrash(t *testing.T) {
+func TestHandleReceived_SuspendedTenantOnSend_MarkedNoCrashNoDoubleAdvance(t *testing.T) {
 	bot := &fakeBot{contResp: withInput(typebot.ChatResponse{SessionID: "s1", Messages: []typebot.Message{{Type: "text", Text: "r"}}})}
 	snd := &fakeSender{err: &lidmo.HTTPError{Status: 402}}
 	b, st := newBridge(t, bot, snd)
@@ -255,7 +258,39 @@ func TestHandleReceived_SuspendedTenantOnSend_NotMarkedLoggedNoCrash(t *testing.
 	if err := b.HandleReceived(context.Background(), d); err != nil {
 		t.Fatalf("suspended should not error the worker, got %v", err)
 	}
-	if done, _ := st.IsEventProcessed("e11"); done {
-		t.Error("event marked despite suspended tenant")
+	if done, _ := st.IsEventProcessed("e11"); !done {
+		t.Error("event should be marked (flow advanced); prevents infinite re-advance")
+	}
+	_ = b.HandleReceived(context.Background(), d) // duplicate must not re-advance
+	if bot.contCalls != 1 {
+		t.Errorf("ContinueChat calls = %d, want 1", bot.contCalls)
+	}
+}
+
+func TestHandleReceived_LongChoiceLabel_ReplyFeedsFullLabel(t *testing.T) {
+	const full = "Quero falar com um atendente humano agora" // > 20 runes
+
+	// Turn 1: Typebot renders a choice whose label exceeds the WhatsApp button
+	// limit; the bridge stores the generated option-id -> full-label map.
+	bot := &fakeBot{contResp: typebot.ChatResponse{
+		SessionID: "s1",
+		Input: &typebot.Input{Type: "choice input", Items: []typebot.ChoiceItem{
+			{ID: "tb1", Label: full}, {ID: "tb2", Label: "Outra coisa"},
+		}},
+	}}
+	b, st := newBridge(t, bot, &fakeSender{})
+	_ = st.SetSession("5511", "s1")
+	if err := b.HandleReceived(context.Background(), ReceivedData{EventID: "c1", ProviderMessageID: "pc1", From: "5511", Type: TypeText, Text: "menu"}); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+
+	// Turn 2: the reply echoes our generated id and a truncated title. The full
+	// label (not the truncated title) must be fed to continueChat.
+	err := b.HandleReceived(context.Background(), ReceivedData{EventID: "c2", ProviderMessageID: "pc2", From: "5511", Type: "interactive", ReplyID: "opt-0", ReplyTitle: full[:20]})
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if bot.lastContMsg != full {
+		t.Errorf("continue msg = %q, want full label %q", bot.lastContMsg, full)
 	}
 }

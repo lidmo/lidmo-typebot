@@ -82,33 +82,79 @@ func (b *Bridge) HandleReceived(ctx context.Context, d ReceivedData) error {
 		return fmt.Errorf("typebot: %w", err)
 	}
 
-	// 5. Translate and send the bot reply in order.
+	// 5. Translate the turn.
 	sreqs, terr := translate.Translate(resp)
 	if terr != nil {
 		// Cannot render this turn (e.g. >10 choices). The flow already advanced;
-		// persist the session and mark processed so a redelivery does not advance
-		// it again. Report the limit, do not loop.
+		// persist and mark so a redelivery does not advance it again.
 		b.log.Warn("cannot translate typebot turn", "from", d.From, "error", terr)
 		return b.persist(d, resp)
 	}
+
+	// 6. The Typebot flow has already advanced. Record the choice id->label map,
+	// then persist the session and mark the event processed BEFORE sending, so a
+	// redelivery of this event never advances the flow twice (the anti-goal).
+	// Outbound sends are therefore best-effort: a send failure drops that bubble
+	// (there is no reliable relay redelivery after the 2xx ack).
+	b.rememberChoices(d.From, resp, sreqs)
+	if err := b.persist(d, resp); err != nil {
+		return err
+	}
+
+	// 7. Best-effort send of the bot reply, in order.
 	for i, s := range sreqs {
 		s.From = b.assetFrom
 		s.To = d.From
 		s.ClientReference = fmt.Sprintf("lidmo-typebot:%s:%d", d.ProviderMessageID, i)
 		if err := b.sender.SendMessage(ctx, s); err != nil {
 			if lidmo.IsSuspended(err) {
-				// Terminal for a suspended tenant: stop, do not mark (no-loss),
-				// do not error the worker.
 				b.log.Warn("tenant suspended; dropping outbound", "from", d.From)
-				return nil
+			} else {
+				b.log.Warn("outbound send failed; dropped (best-effort)", "from", d.From, "error", err)
 			}
-			// Transient: not marked; a redelivery re-processes.
-			return fmt.Errorf("send message: %w", err)
+			return nil
 		}
 	}
+	return nil
+}
 
-	// 6. Persist session (D-END clears when the flow awaits nothing), then mark.
-	return b.persist(d, resp)
+// rememberChoices stores the option-id -> full-label map when the turn rendered
+// an interactive choice, so a later reply (whose WhatsApp title is truncated)
+// can be resolved back to the exact Typebot label. Cleared otherwise.
+func (b *Bridge) rememberChoices(phone string, resp typebot.ChatResponse, sreqs []lidmo.SendRequest) {
+	var inter *lidmo.Interactive
+	for i := range sreqs {
+		if sreqs[i].Type == "interactive" {
+			inter = sreqs[i].Interactive
+			break
+		}
+	}
+	if inter == nil || resp.Input == nil {
+		_ = b.store.ClearChoices(phone)
+		return
+	}
+	m := make(map[string]string)
+	switch inter.Kind {
+	case "button":
+		for i, btn := range inter.Buttons {
+			if i < len(resp.Input.Items) {
+				m[btn.ID] = resp.Input.Items[i].Label
+			}
+		}
+	case "list":
+		if len(inter.Sections) > 0 {
+			for i, row := range inter.Sections[0].Rows {
+				if i < len(resp.Input.Items) {
+					m[row.ID] = resp.Input.Items[i].Label
+				}
+			}
+		}
+	}
+	if len(m) == 0 {
+		_ = b.store.ClearChoices(phone)
+		return
+	}
+	_ = b.store.SetChoices(phone, m)
 }
 
 // persist stores the new session (or clears it at flow end) and marks the event.
@@ -162,6 +208,15 @@ func attrValue(attr string, d ReceivedData) string {
 
 // fedMessage decides the string handed to Typebot for this inbound.
 func (b *Bridge) fedMessage(d ReceivedData) string {
+	// Interactive reply: resolve the (possibly truncated) option back to the
+	// exact Typebot label via the stored id map; fall back to the title.
+	if d.ReplyID != "" {
+		if m, err := b.store.Choices(d.From); err == nil {
+			if full, ok := m[d.ReplyID]; ok && full != "" {
+				return full
+			}
+		}
+	}
 	if d.ReplyTitle != "" { // button/list reply: match by title (§6.2)
 		return d.ReplyTitle
 	}
