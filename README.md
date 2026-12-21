@@ -71,6 +71,14 @@ docker build -t lidmo-typebot .
 docker run --env-file .env -p 8080:8080 -v lidmo-typebot-data:/data lidmo-typebot
 ```
 
+A published multi-arch image is at `ghcr.io/lidmo/lidmo-typebot`.
+
+## Self-hosting
+
+For a turnkey single-tenant deployment — `docker compose` with a bundled Caddy
+(auto-HTTPS) or your own reverse proxy, plus the one-shot provisioning step —
+see [docs/self-hosting.md](docs/self-hosting.md).
+
 ## Delivery semantics
 
 - **Ack-then-async, advance-once.** The webhook verifies the HMAC, dedups, and

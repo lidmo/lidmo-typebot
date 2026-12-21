@@ -1,3 +1,8 @@
 bin/
 *.db
 .superpowers/
+
+# Operator runtime files — never commit real secrets
+.env
+lidmo-typebot.secret
+out/
