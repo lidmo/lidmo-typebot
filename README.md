@@ -110,3 +110,7 @@ see [docs/self-hosting.md](docs/self-hosting.md).
   client's self-host version at first onboarding.
 - **No billing/Pix/PSP**: transport only. Charging, if any, lives inside the
   Typebot flow (e.g. an HTTP Request block) — the bridge never sees it.
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 Lídmo.
