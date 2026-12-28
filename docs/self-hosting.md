@@ -13,6 +13,12 @@ Run a separate deployment per flow/asset.
   `phone_number_id` (the asset `from`).
 - From Typebot: the base URL of your self-hosted Typebot, the **public id** of
   the published flow, and an **API token**.
+- An **NTP-synchronized host clock**. The relay signs each webhook in the
+  `X-Lidmo-Signature` header with a timestamp (`t=<unix_seconds>,v1=<hex>`), and this service only accepts signatures within a **300-second
+  (5-minute) freshness window**. If the clock drifts more than 300 s, valid relay
+  webhooks are rejected (401) and deliveries fail. Enable NTP with
+  `systemd-timesyncd`, `chrony`, `ntpd`, or your platform's time sync, and verify
+  with `timedatectl status` (expect `System clock synchronized: yes`).
 
 Only the **Lidmo relay** delivers webhooks to this service (Typebot replies
 synchronously, so it is called out, not in). The service must therefore be

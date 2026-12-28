@@ -15,18 +15,22 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	// SignatureHeader carries the relay HMAC: "sha256=<hex>".
-	SignatureHeader = "X-Lidmo-Signature-256"
-	// EventIDHeader carries the relay dedup key (stable across redeliveries).
-	EventIDHeader   = "X-Lidmo-Event-Id"
-	maxJSONResponse = 1 << 20
-	maxMediaBytes   = 64 << 20
+	// RelaySignatureHeader carries the relay HMAC:
+	// "t=<unix_seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<rawBody>")>".
+	RelaySignatureHeader = "X-Lidmo-Signature"
+	relayMaxSkewSeconds  = 300
+	maxJSONResponse      = 1 << 20
+	maxMediaBytes        = 64 << 20
 )
+
+var relayTimestampRe = regexp.MustCompile(`^[0-9]{1,12}$`)
 
 // HTTPError is a non-2xx lidmo-bsp response. The body is not retained.
 type HTTPError struct{ Status int }
@@ -271,17 +275,40 @@ func (c *Client) RegisterWebhookEndpoint(ctx context.Context, endpointURL string
 	return out.SigningSecret, nil
 }
 
-// VerifyRelaySignature checks "sha256=<hex HMAC-SHA256(secret, body)>".
-func VerifyRelaySignature(secret, header string, body []byte) bool {
-	const prefix = "sha256="
-	if !strings.HasPrefix(header, prefix) {
+// VerifyRelaySignature checks a RelaySignatureHeader value against the raw body
+// and rejects timestamps more than 300s away from now. There is deliberately no
+// fallback to the body-only scheme (anti-downgrade).
+func VerifyRelaySignature(secret, sigHeader string, body []byte, now time.Time) bool {
+	if secret == "" {
 		return false
 	}
-	got, err := hex.DecodeString(strings.TrimPrefix(header, prefix))
-	if err != nil || len(got) == 0 {
+	fields := map[string]string{}
+	for _, part := range strings.Split(sigHeader, ",") {
+		k, v, _ := strings.Cut(part, "=")
+		k = strings.Trim(k, " ")
+		if k != "t" && k != "v1" {
+			continue
+		}
+		if _, dup := fields[k]; dup {
+			return false
+		}
+		fields[k] = strings.Trim(v, " ")
+	}
+	tRaw := fields["t"]
+	v1, ok := fields["v1"]
+	if !ok || !relayTimestampRe.MatchString(tRaw) {
 		return false
 	}
-	m := hmac.New(sha256.New, []byte(secret))
-	m.Write(body)
-	return hmac.Equal(got, m.Sum(nil))
+	ts, err := strconv.ParseInt(tRaw, 10, 64)
+	if err != nil {
+		return false
+	}
+	if skew := now.Unix() - ts; skew > relayMaxSkewSeconds || skew < -relayMaxSkewSeconds {
+		return false
+	}
+	// Sign over t exactly as received, never a re-formatted integer.
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(tRaw + "."))
+	mac.Write(body)
+	return hmac.Equal([]byte(hex.EncodeToString(mac.Sum(nil))), []byte(v1))
 }

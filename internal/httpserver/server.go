@@ -5,6 +5,7 @@ package httpserver
 import (
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/lidmo/lidmo-typebot/internal/bridge"
 	"github.com/lidmo/lidmo-typebot/internal/config"
@@ -26,8 +27,9 @@ func New(cfg config.Config, wk *worker.Worker, dedup func(eventID string) (bool,
 		if !ok {
 			return
 		}
-		// Verify HMAC before parsing or any side effect. Empty/invalid → 401.
-		if !lidmo.VerifyRelaySignature(cfg.LidmoWebhookSecret, r.Header.Get(lidmo.SignatureHeader), body) {
+		// Verify HMAC and freshness before parsing or any side effect.
+		// Empty/invalid/stale → 401.
+		if !lidmo.VerifyRelaySignature(cfg.LidmoWebhookSecret, r.Header.Get(lidmo.RelaySignatureHeader), body, time.Now()) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
