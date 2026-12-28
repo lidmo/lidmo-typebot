@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testKey = "key_test"
@@ -253,23 +254,69 @@ func TestRegisterWebhookEndpoint_PostsURLAssetsEvents_ReturnsSecret(t *testing.T
 	}
 }
 
-func TestVerifyRelaySignature_AcceptsValid_RejectsTamperedAndEmpty(t *testing.T) {
-	secret := "s3cr3t"
-	body := []byte(`{"event":"message.received"}`)
-	m := hmac.New(sha256.New, []byte(secret))
-	m.Write(body)
-	valid := "sha256=" + hex.EncodeToString(m.Sum(nil))
+// Canonical cross-implementation parity vector (lidmo-bsp, -wp, -mautic, -chatwoot).
+const (
+	vectorSecret = "whsec_test_relay"
+	vectorT      = 1735000000
+	vectorBody   = `{"id":"evt_test_001","type":"message.status"}`
+	vectorV1     = "1a4ce459486606d12395c6a442cc8023860c93925fc978ba3198edbd93db3476"
+)
 
-	if !VerifyRelaySignature(secret, valid, body) {
-		t.Error("valid signature rejected")
+func relayV1(secret, t string, body []byte) string {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte(t + "." + string(body)))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+func TestVerifyRelaySignature(t *testing.T) {
+	const good = "t=1735000000,v1=" + vectorV1
+	now := time.Unix(vectorT, 0)
+	// signed builds a header whose MAC is correct for raw, so that only the
+	// rule under test can reject it.
+	signed := func(raw string) string {
+		return "t=" + raw + ",v1=" + relayV1(vectorSecret, raw, []byte(vectorBody))
 	}
-	if VerifyRelaySignature(secret, valid, []byte("tampered")) {
-		t.Error("tampered body accepted")
+
+	tests := []struct {
+		name   string
+		secret string
+		header string
+		body   string
+		now    time.Time
+		want   bool
+	}{
+		{"parity vector", vectorSecret, good, vectorBody, now, true},
+		{"age at limit", vectorSecret, good, vectorBody, now.Add(300 * time.Second), true},
+		{"skew at limit", vectorSecret, good, vectorBody, now.Add(-300 * time.Second), true},
+		{"stale", vectorSecret, good, vectorBody, now.Add(301 * time.Second), false},
+		{"future", vectorSecret, good, vectorBody, now.Add(-301 * time.Second), false},
+		{"unknown key ignored", vectorSecret, good + ",v2=abc", vectorBody, now, true},
+		{"duplicate unknown key ignored", vectorSecret, good + ",x=1,x=2", vectorBody, now, true},
+		{"spaces trimmed", vectorSecret, " t = 1735000000 , v1 = " + vectorV1 + " ", vectorBody, now, true},
+		{"reversed order", vectorSecret, "v1=" + vectorV1 + ",t=1735000000", vectorBody, now, true},
+		{"empty header", vectorSecret, "", vectorBody, now, false},
+		{"empty secret", "", "t=1735000000,v1=" + relayV1("", "1735000000", []byte(vectorBody)), vectorBody, now, false},
+		{"missing v1", vectorSecret, "t=1735000000", vectorBody, now, false},
+		{"empty v1", vectorSecret, "t=1735000000,v1=", vectorBody, now, false},
+		{"missing t", vectorSecret, "v1=" + vectorV1, vectorBody, now, false},
+		{"duplicate t", vectorSecret, "t=1735000000," + good, vectorBody, now, false},
+		{"duplicate v1", vectorSecret, good + ",v1=" + vectorV1, vectorBody, now, false},
+		{"tampered body", vectorSecret, good, "tampered", now, false},
+		{"wrong secret", "other", good, vectorBody, now, false},
+		{"leading zero is not canonical", vectorSecret, "t=01735000000,v1=" + vectorV1, vectorBody, now, false},
+		{"raw t is signed", vectorSecret, signed("01735000000"), vectorBody, now, true},
+		{"sha256 prefix", vectorSecret, "t=1735000000,v1=sha256=" + vectorV1, vectorBody, now, false},
+		{"uppercase hex", vectorSecret, "t=1735000000,v1=" + strings.ToUpper(vectorV1), vectorBody, now, false},
+		{"trailing newline in t", vectorSecret, signed("1735000000\n"), vectorBody, now, false},
+		{"tab not trimmed", vectorSecret, signed("\t1735000000"), vectorBody, now, false},
+		{"signed t", vectorSecret, signed("+1735000000"), vectorBody, now, false},
+		{"t over 12 digits", vectorSecret, signed("0001735000000"), vectorBody, now, false},
 	}
-	if VerifyRelaySignature(secret, "", body) {
-		t.Error("empty header accepted")
-	}
-	if VerifyRelaySignature(secret, "sha256=", body) {
-		t.Error("empty hex accepted")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := VerifyRelaySignature(tc.secret, tc.header, []byte(tc.body), tc.now); got != tc.want {
+				t.Errorf("VerifyRelaySignature(%q) = %v, want %v", tc.header, got, tc.want)
+			}
+		})
 	}
 }
